@@ -6,9 +6,9 @@ import numpy as np
 import torch
 import torchaudio
 import torchaudio.transforms as T
+from hmmlearn import hmm
 from torch.nn import functional as F
 from torch.utils.data import Dataset
-from hmmlearn import hmm
 from matplotlib import pyplot as plt
 import librosa.display as librosadisplay
 
@@ -26,30 +26,25 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 # Dataset for training
 class Vocal2MIDIDataset(Dataset):
-    def __init__(self, cqts, midis):
+    def __init__(self, cqts, midis, predict=False, num_samples=None, name="",
+        padding=0):
         self.cqts = cqts
-        self.midis = midis
+        self.predict = predict
+        if predict:
+            self.num_samples = num_samples
+            self.name = name
+            self.padding = padding
+        else:
+            self.midis = midis
 
     def __len__(self):
         return len(self.cqts)
 
     def __getitem__(self, idx):
-        return self.cqts[idx], self.midis[idx]
-
-
-# Dataset for predictions only (no labels)
-class Vocal2MIDIPredictDataset(Dataset):
-    def __init__(self, cqts, num_samples, name="", padding=0):
-        self.cqts = cqts
-        self.num_samples = num_samples
-        self.name = name
-        self.padding = padding
-
-    def __len__(self):
-        return len(self.cqts)
-
-    def __getitem__(self, idx):
-        return self.cqts[idx]
+        if self.predict:
+            return self.cqts[idx]
+        else:
+            return self.cqts[idx], self.midis[idx]
 
 
 # Generate a CQT from a waveform
@@ -69,20 +64,18 @@ def generate_spectrogram(waveform):
 
     # Convert to dB and normalize between 0 and 1
     vocals_cqt_db = librosa.amplitude_to_db(vocals_cqt, ref=np.max)
-    vocals_cqt_db = torch.Tensor(vocals_cqt_db).to(device)
     vocals_cqt_db = (vocals_cqt_db - vocals_cqt_db.min()) / (
         vocals_cqt_db.max() - vocals_cqt_db.min()
     )
 
     # Power scaling increases the difference between low and high loudness
     p = 2
-    vocals_cqt_db = vocals_cqt_db**p
+    vocals_cqt_db = vocals_cqt_db ** p
 
     # Experimemnt with hpss again
-    H, _ = librosa.decompose.hpss(vocals_cqt_db.cpu().numpy())
+    H, _ = librosa.decompose.hpss(vocals_cqt_db)
 
     return torch.tensor(H, device=device)
-    # return vocals_cqt_db
 
 
 # Make a piano roll tensor from a midi file
@@ -106,7 +99,8 @@ def midi_file_to_tensor(track_path, cqt_length, waveform_seconds=None):
         time_in_ticks += msg.time
         if msg.type == "note_on" and msg.velocity > 0:
             note_events.append((msg.note, time_in_ticks, 1))  # Note-on
-        elif msg.type == "note_off" or (msg.type == "note_on" and msg.velocity == 0):
+        elif msg.type == "note_off" or (
+            msg.type == "note_on" and msg.velocity == 0):
             note_events.append((msg.note, time_in_ticks, 0))  # Note-off
 
     # If waveform_seconds was passed in, calculate how much to pad.
@@ -118,9 +112,11 @@ def midi_file_to_tensor(track_path, cqt_length, waveform_seconds=None):
             for msg in merged_track:
                 if msg.type == "set_tempo":
                     BPM = msg.tempo
-            padding_ticks = mido.second2tick(padding_seconds, midi.ticks_per_beat, BPM)
+            padding_ticks = mido.second2tick(padding_seconds,
+                                             midi.ticks_per_beat, BPM)
             # Add the padding
-            midi_notes = torch.cat((midi_notes, torch.zeros(128, padding_ticks)), dim=1)
+            midi_notes = torch.cat(
+                (midi_notes, torch.zeros(128, padding_ticks)), dim=1)
             total_ticks += padding_ticks
 
     # Fill the MIDI tensor between note_ons and note_offs
@@ -213,7 +209,8 @@ def tensor_to_midi(midi_tensor, original_samples_length):
                 msg_type = "note_on" if notes[note] else "note_off"
                 track.append(
                     mido.Message(
-                        msg_type, note=note, velocity=velocity, time=(tick - last_tick)
+                        msg_type, note=note, velocity=velocity,
+                        time=(tick - last_tick)
                     )
                 )
                 last_tick = tick
@@ -246,7 +243,8 @@ def midi_to_audio(
 
     # Convert MIDI ticks to time (120 BPM default)
     tempo = 500000  # Microseconds per beat (default = 120 BPM)
-    tick_to_sec = lambda ticks: mido.tick2second(ticks, midi.ticks_per_beat, tempo)
+    tick_to_sec = lambda ticks: mido.tick2second(ticks, midi.ticks_per_beat,
+                                                 tempo)
 
     # Process MIDI events
     active_notes = {}  # {note: (start_time, velocity)}
@@ -266,7 +264,8 @@ def midi_to_audio(
     audio_length = int(total_duration * sample_rate)
     output_audio = np.zeros(audio_length)
 
-    fade_samples = int(fade_duration * sample_rate)  # Number of samples for fade-in/out
+    fade_samples = int(
+        fade_duration * sample_rate)  # Number of samples for fade-in/out
 
     # Synthesize audio
     for start_time, end_time, note in events:
@@ -284,10 +283,12 @@ def midi_to_audio(
 
         # Stretch sample to fit note duration
         target_length = max(
-            end_sample - start_sample, round(sample_rate * sample_length_min_secs)
+            end_sample - start_sample,
+            round(sample_rate * sample_length_min_secs)
         )
         scale_factor = len(sample) / target_length
-        note_sample = librosa.effects.time_stretch(note_sample, rate=scale_factor)
+        note_sample = librosa.effects.time_stretch(note_sample,
+                                                   rate=scale_factor)
 
         # Apply fade-in and fade-out
         fade_in = np.linspace(0, 1, fade_samples)
@@ -312,7 +313,8 @@ def mix_tracks(track_name, new_vocals, accomp_volume=1.0, vocals_volume=1.0):
     # Load accompaniment and new vocals
     accompaniment, sr1 = librosa.load(track_name, sr=22050)
 
-    new_vocals = librosa.resample(new_vocals, orig_sr=SAMPLE_RATE, target_sr=22050)
+    new_vocals = librosa.resample(new_vocals, orig_sr=SAMPLE_RATE,
+                                  target_sr=22050)
 
     # Scale the shorter track to match the longer track
     len_acc, len_vocals = len(accompaniment), len(new_vocals)
@@ -341,18 +343,24 @@ def mix_tracks(track_name, new_vocals, accomp_volume=1.0, vocals_volume=1.0):
 
 
 # Process wav files and midi labels to make a train dataset
-def make_train_dataset(wav_path, midi_path, augment=True):
+def make_train_dataset(wav_path, midi_path, augment=True, display=False, pad=False):
     waveform, sr = torchaudio.load(wav_path)
     resample = T.Resample(orig_freq=sr, new_freq=SAMPLE_RATE)
     waveform = resample(waveform)
     cqt = generate_spectrogram(waveform)
 
+    if pad:
+        waveform_seconds = waveform.shape[-1] / SAMPLE_RATE
+    else:
+        waveform_seconds = None
+
     # Generate a midi tensor
-    midi_tensor = midi_file_to_tensor(midi_path, cqt.shape[1])
+    midi_tensor = midi_file_to_tensor(midi_path, cqt.shape[1],
+                                      waveform_seconds=waveform_seconds)
 
     # Put MIDI to CQT range
     midi_tensor = midi_tensor[
-        librosa.note_to_midi("C2") : librosa.note_to_midi("C2") + 60, :
+        librosa.note_to_midi("C2"): librosa.note_to_midi("C2") + 60, :
     ]
 
     # Display overlaid
@@ -375,7 +383,7 @@ def make_train_dataset(wav_path, midi_path, augment=True):
             cqt_chunks.append(cqt_chunk.cpu())
             midi_chunks.append(midi_chunk.cpu())
 
-    display_midi_and_cqt(midi_tensor, cqt)
+    if display: display_midi_and_cqt(midi_tensor, cqt)
     split(cqt, midi_tensor)
 
     if augment:
@@ -426,43 +434,17 @@ def make_predict_dataset(wav_path, song_name):
         cqt_chunk = cqt[:, start:end]
         padding = FRAMES_PER_IMAGE - cqt_chunk.shape[-1]
         cqt_chunk = torch.cat(
-            [cqt_chunk, torch.zeros(size=(cqt.shape[0], padding), device=device)],
+            [cqt_chunk,
+             torch.zeros(size=(cqt.shape[0], padding), device=device)],
             dim=-1,
         )
         cqt_chunks.append(cqt_chunk.cpu())
     else:
         padding = 0
-    return Vocal2MIDIPredictDataset(
-        cqt_chunks, waveform_num_samples, song_name, padding=padding
+    return Vocal2MIDIDataset(
+        cqt_chunks, waveform_num_samples, predict=True, name=song_name,
+        padding=padding, num_samples=waveform_num_samples
     )
-
-
-# Unused
-def apply_hmm(predictions, transition_prob=0.8):
-    batch_size, num_notes, num_frames = predictions.shape
-    smoothed = torch.zeros_like(predictions)
-
-    for b in range(batch_size):
-        for n in range(num_notes):
-            # Define the HMM model
-            model = hmm.GaussianHMM(
-                n_components=2, covariance_type="diag", init_params=""
-            )
-            model.startprob_ = np.array([1 - transition_prob, transition_prob])
-            model.transmat_ = np.array(
-                [
-                    [transition_prob, 1 - transition_prob],
-                    [1 - transition_prob, transition_prob],
-                ]
-            )
-            # Means and covariances manually
-            model.means_ = np.array([[0.0], [1.0]])
-            model.covars_ = np.array([[0.1], [0.1]])  # Small variance
-            # Fit HMM to the note probabilities over time
-            note_probs = predictions[b, n, :].cpu().numpy().reshape(-1, 1)
-            states = model.predict(note_probs)
-            smoothed[b, n, :] = torch.tensor(states)
-    return smoothed
 
 
 def display_midi_and_cqt(midi_tensor, cqt):
@@ -488,3 +470,29 @@ def display_midi_and_cqt(midi_tensor, cqt):
         alpha=0.5,
     )
     plt.show()
+
+def apply_hmm(predictions, transition_prob=0.8):
+    batch_size, num_notes, num_frames = predictions.shape
+    smoothed = torch.zeros_like(predictions)
+
+    for b in range(batch_size):
+        for n in range(num_notes):
+            # Define the HMM model
+            model = hmm.GaussianHMM(
+                n_components=2, covariance_type="diag", init_params=""
+            )
+            model.startprob_ = np.array([1 - transition_prob, transition_prob])
+            model.transmat_ = np.array(
+                [
+                    [transition_prob, 1 - transition_prob],
+                    [1 - transition_prob, transition_prob],
+                ]
+            )
+            # Means and covariances manually
+            model.means_ = np.array([[0.0], [1.0]])
+            model.covars_ = np.array([[0.1], [0.1]])  # Small variance
+            # Fit HMM to the note probabilities over time
+            note_probs = predictions[b, n, :].cpu().numpy().reshape(-1, 1)
+            states = model.predict(note_probs)
+            smoothed[b, n, :] = torch.tensor(states)
+    return smoothed

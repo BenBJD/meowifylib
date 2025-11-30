@@ -17,7 +17,8 @@ from meowifylib.constants import (
     BINS_PER_OCTAVE,
     FRAMES_PER_IMAGE,
 )
-from meowifylib.neural import MeowifyVocal2MIDINet
+# from meowifylib.neural import MeowifyVocal2MIDINet
+from meowifylib.neural import ViT2MidiNet
 from meowifylib.processing import (
     tensor_to_midi,
     midi_to_audio,
@@ -27,4 +28,4 @@ from meowifylib.processing import (
 )
 from meowifylib.separate import extract_vocals
 from meowifylib.eval import evaluate_transcription, calculate_weighted_accuracy
-from meowifylib.run import meowify_song
+# from meowifylib.run import meowify_song

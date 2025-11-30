@@ -1,7 +1,11 @@
 import numpy as np
 import librosa
 import mir_eval.transcription
+import torch
+from torchmetrics import Metric
+
 from meowifylib.constants import SAMPLE_RATE, HOP_LENGTH, FMIN
+from meowifylib.processing import apply_hmm
 
 
 def calculate_weighted_accuracy(predictions, targets):
@@ -135,3 +139,32 @@ def evaluate_transcription(
     )
 
     return scores
+
+
+class MirEvalMetric(Metric):
+    def __init__(self, **kwargs):
+        super().__init__()
+        # Use add_state to make the lists compatible with DDP sync
+        self.add_state("all_preds", default=[], dist_reduce_fx="cat")
+        self.add_state("all_targets", default=[], dist_reduce_fx="cat")
+
+        # Store mir_eval parameters
+        self.mir_eval_params = kwargs
+
+    def update(self, preds: torch.Tensor, targets: torch.Tensor):
+        # Accumulate tensors
+        self.all_preds.append(preds.cpu())
+        self.all_targets.append(targets.cpu())
+
+    def compute(self):
+        # Concatenate all stored tensors
+        full_preds = (torch.cat(self.all_preds, dim=0) > 0.5).numpy()
+        full_targets = torch.cat(self.all_targets, dim=0).numpy()
+
+        metrics = evaluate_transcription(full_targets, full_preds)
+
+        return {
+            "note_f1": torch.tensor(metrics["F-measure"]),
+            "note_precision": torch.tensor(metrics["Precision"]),
+            "note_recall": torch.tensor(metrics["Recall"]),
+        }

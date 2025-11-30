@@ -1,299 +1,251 @@
 import math
-
 import lightning as L
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
+import timm
+from torchmetrics import MetricCollection
+from torchmetrics.classification import BinaryPrecision, BinaryRecall, BinaryF1Score, BinaryAveragePrecision
 
-# import torchtune.modules
-from sklearn.metrics import (
-    precision_recall_fscore_support,
-    roc_auc_score,
-    average_precision_score,
-)
+from meowifylib.eval import MirEvalMetric
 
 
 class FocalLoss(nn.Module):
-    def __init__(self, alpha=0.25, gamma=2):
-        super(FocalLoss, self).__init__()
+    def __init__(self, alpha=0.75, gamma=2, reduction='mean'):
+        super().__init__()
         self.alpha = alpha
         self.gamma = gamma
+        self.reduction = reduction
 
     def forward(self, inputs, targets):
-        p = torch.sigmoid(inputs)
-        ce_loss = nn.functional.binary_cross_entropy_with_logits(
-            inputs, targets, reduction="none"
-        )
-        p = torch.clamp(p, min=1e-7, max=1 - 1e-7)
-        loss = (
-            self.alpha * (1 - p) ** self.gamma * ce_loss
-            + (1 - self.alpha) * p**self.gamma * ce_loss
-        )
-        return loss.mean()
+        # inputs: Logits, targets: Binary (0 or 1)
+        bce_loss = F.binary_cross_entropy_with_logits(inputs, targets, reduction='none')
+        pt = torch.exp(-bce_loss)
+        alpha_t = targets * self.alpha + (1 - targets) * (1 - self.alpha)
+
+        # 2. Apply the full focal loss equation
+        focal_loss = alpha_t * (1 - pt) ** self.gamma * bce_loss
+
+        if self.reduction == 'mean':
+            return focal_loss.mean()
+        elif self.reduction == 'sum':
+            return focal_loss.sum()
+        else:
+            return focal_loss
 
 
-# Adapted from https://web.archive.org/web/20230315052215/https://pytorch.org/tutorials/beginner/transformer_tutorial.html
-class PositionalEncoding(nn.Module):
-    def __init__(self, embed_dim):
+class DiceLoss(nn.Module):
+    def __init__(self, smooth=1e-6):
+        """
+        Calculates the Dice Loss (1 - Dice Coefficient).
+        Smooth is added to prevent division by zero.
+        """
         super().__init__()
-        self.embed_dim = embed_dim
+        self.smooth = smooth
 
-    def forward(self, x):
-        """
-        Args:
-        - x: Input tensor of shape (batch_size, seq_len, embed_dim)
-        Returns:
-        - Tensor with positional encoding added
-        """
-        seq_len = x.size(1)
-        device = x.device
+    def forward(self, inputs, targets):
+        # 1. Apply Sigmoid to logits to get probabilities [0, 1]
+        # This is critical if your model output (inputs) are raw logits.
+        inputs = torch.sigmoid(inputs)
 
-        position = torch.arange(0, seq_len, device=device).unsqueeze(1)  # (seq_len, 1)
-        div_term = torch.exp(
-            torch.arange(0, self.embed_dim, 2, device=device)
-            * -(math.log(10000.0) / self.embed_dim)
-        )  # (embed_dim/2)
+        # 2. Flatten the tensors to compute global intersection and union
+        # Inputs and targets should be (B, C, H, W). We flatten to (B*C*H*W)
+        inputs = inputs.view(-1)
+        targets = targets.view(-1)
 
-        pe = torch.zeros(seq_len, self.embed_dim, device=device)
-        pe[:, 0::2] = torch.sin(position * div_term)
-        pe[:, 1::2] = torch.cos(position * div_term)
+        # 3. Calculate Intersection (True Positives) and Union
+        intersection = (inputs * targets).sum()
+        union = inputs.sum() + targets.sum()
 
-        pe = pe.unsqueeze(0)  # shape: (1, seq_len, embed_dim)
-        return x + pe
+        # 4. Compute Dice Coefficient
+        dice_coefficient = (2. * intersection + self.smooth) / (
+                union + self.smooth)
+
+        # 5. Dice Loss is 1 - Dice Coefficient
+        return 1 - dice_coefficient
 
 
-class MeowifyVocal2MIDINet(L.LightningModule):
+# Define the Combined Loss
+class CombinedLoss(nn.Module):
+    def __init__(self, lambda_dice=1.0, focal_alpha=0.25, focal_gamma=2):
+        super().__init__()
+
+        # Weighting factor for the Dice component
+        self.lambda_dice = lambda_dice
+
+        # Initialize the two component losses
+        self.focal_loss = FocalLoss(alpha=focal_alpha, gamma=focal_gamma,
+                                    reduction='mean')
+        self.dice_loss = DiceLoss(smooth=1e-6)
+
+    def forward(self, inputs, targets):
+        # 1. Calculate Focal Loss (Classification focus)
+        focal = self.focal_loss(inputs, targets)
+
+        # 2. Calculate Dice Loss (Structural overlap focus)
+        dice = self.dice_loss(inputs, targets)
+
+        # 3. Combine with a weighted sum
+        total_loss = focal + self.lambda_dice * dice
+
+        return total_loss
+
+class ViT2MidiNet(L.LightningModule):
     def __init__(self, lr=0.0001, warmup_epochs=5, epochs=20):
         super().__init__()
+        self.save_hyperparameters()  # Saves lr, epochs, etc to checkpoints
 
-        self.smoothing = 0.0  # unused
         self.lr = lr
         self.warmup_epochs = warmup_epochs
         self.epochs = epochs
 
-        self.conv1d_1 = nn.Conv1d(
-            in_channels=120, out_channels=512, kernel_size=7, padding=3
+        # --- Architecture: Encoder ---
+        # We use 128x512 internally (padded), but actual input is 120x512
+        self.encoder = timm.create_model(
+            'vit_tiny_patch16_224',
+            pretrained=True,
+            num_classes=0,
+            img_size=(128, 512),  # Padded size
+            dynamic_img_size=True
         )
-        self.bn1d_1 = nn.BatchNorm1d(512)
 
-        self.conv1d_2 = nn.Conv1d(
-            in_channels=512, out_channels=256, kernel_size=5, padding=2
+        # Adapt input to 1 channel (CQT) instead of 3 (RGB)
+        old_weights = self.encoder.patch_embed.proj.weight
+        self.encoder.patch_embed.proj.weight = nn.Parameter(
+            old_weights.mean(dim=1, keepdim=True))
+
+        embed_dim = self.encoder.num_features  # 768
+
+        # --- Architecture: Decoder ---
+        # Upsample from bottleneck (8x32) back to full size (128x512)
+        self.decoder = nn.Sequential(
+            nn.ConvTranspose2d(embed_dim, 256, kernel_size=2, stride=2),
+            # -> 16x64
+            nn.BatchNorm2d(256), nn.GELU(),
+            nn.ConvTranspose2d(256, 128, kernel_size=2, stride=2),  # -> 32x128
+            nn.BatchNorm2d(128), nn.GELU(),
+            nn.ConvTranspose2d(128, 64, kernel_size=2, stride=2),  # -> 64x256
+            nn.BatchNorm2d(64), nn.GELU(),
+            nn.ConvTranspose2d(64, 32, kernel_size=2, stride=2),  # -> 128x512
+            nn.BatchNorm2d(32), nn.GELU(),
         )
-        self.bn1d_2 = nn.BatchNorm1d(256)
 
-        self.conv1d_4 = nn.Conv1d(
-            in_channels=256, out_channels=512, kernel_size=3, padding=1
-        )
-        self.bn1d_4 = nn.BatchNorm1d(512)
+        # --- Architecture: Head ---
+        # Compress 120 frequency bins (2 per note) into 60 notes
+        self.final_proj = nn.Conv2d(32, 1, kernel_size=(2, 1), stride=(2, 1))
 
-        # Positional Encoding
-        self.positional_encoding = PositionalEncoding(embed_dim=512)
+        # --- Loss ---
+        self.loss_fn = CombinedLoss(focal_alpha=0.25, focal_gamma=2, lambda_dice=1.0)
 
-        # Attention Layers
-        self.attention = nn.MultiheadAttention(
-            embed_dim=512, num_heads=4, batch_first=True
-        )
-        self.attention_norm1 = nn.LayerNorm(512)
-        self.attention_2 = nn.MultiheadAttention(
-            embed_dim=512, num_heads=4, batch_first=True
-        )
-        self.attention_norm2 = nn.LayerNorm(512)
-
-        # Output Layer
-        self.linear_output = nn.Linear(in_features=512, out_features=60)
-
-        # Activations/Utilities
-        self.relu = nn.ReLU()
-        self.dropout = nn.Dropout(0.1)
-
-        # Metrics
-        self.total_train_loss = 0.0
-        self.total_val_loss = 0.0
-        self.training_losses = []
-        self.val_losses = []
-        self.train_precision = []  # Unused
-        self.train_recall = []  # Unused
-        self.train_f1 = []  # Unused
-        self.val_precision = []
-        self.val_recall = []
-        self.val_f1 = []
-        self.train_auc = []  # Unused
-        self.val_auc = []
-        self.train_map = []  # Unused
-        self.val_map = []
-        self.learning_rates = []
+        # --- Metrics (GPU accelerated) ---
+        self.train_metrics = MetricCollection({
+            "f1": BinaryF1Score(),
+        }, prefix="train_")
+        self.val_metrics = MetricCollection({
+            "map": BinaryAveragePrecision(),
+            "mireval": MirEvalMetric(),
+            "f1": BinaryF1Score(),
+            "precision": BinaryPrecision(),
+            "recall": BinaryRecall(),
+        }, prefix="val_")
 
     def forward(self, x):
         """
-        x: input tensor with shape (batch, 120 notes, frames)
-        Returns:
-        output tensor with shape (batch, 60 notes, frames)
+        x: input tensor (batch, 1, 120, 512)
         """
-        # Downsample notes
-        x = self.relu(self.bn1d_1(self.conv1d_1(x)))
-        x = self.dropout(x)
-        x = self.relu(self.bn1d_2(self.conv1d_2(x)))
-        x = self.dropout(x)
-        x = self.relu(self.bn1d_4(self.conv1d_4(x)))
-        x = self.dropout(x)
+        # 1. Pad Height: 120 -> 128 (to be divisible by patch size 16)
+        # F.pad order: (left, right, top, bottom)
+        x_padded = F.pad(x, (0, 0, 4, 4), "constant", 0)
 
-        # Permute for Attention
-        x = x.permute(0, 2, 1)  # (batch, frames, features)
+        # 2. Encode
+        features = self.encoder.forward_features(x_padded)
 
-        # Positional Encoding
-        x = self.positional_encoding(x)
+        # Remove CLS token
+        if self.encoder.num_prefix_tokens > 0:
+            features = features[:, self.encoder.num_prefix_tokens:]
 
-        # Attention Layers
-        x, _ = self.attention(x, x, x)
-        x = self.attention_norm1(x)  # Normalize attention output
-        x = self.dropout(x)  # Dropout after attention
+        # 3. Reshape: (B, Seq, Dim) -> (B, Dim, H, W)
+        # Grid size for 128x512 input with patch 16 is 8x32
+        B, N, C = features.shape
+        features = features.transpose(1, 2).reshape(B, C, 8, 32)
 
-        x, _ = self.attention_2(x, x, x)
-        x = self.attention_norm2(x)  # Normalize second attention output
-        x = self.dropout(x)  # Dropout after second attention
+        # 4. Decode (Upsample) -> (B, 32, 128, 512)
+        decoded = self.decoder(features)
 
-        # Final Linear Output
-        x = self.linear_output(x)
-        x = x.permute(0, 2, 1)  # (batch, 60 notes, 1024 frames)
+        # 5. Crop Padding: 128 -> 120
+        # We added 4 to top and 4 to bottom
+        decoded = decoded[:, :, 4:-4, :]
 
-        return x
+        # 6. Project: Compress 2 bins per note -> 1 note
+        # Input: (B, 32, 120, 512) -> Output: (B, 1, 60, 512)
+        logits = self.final_proj(decoded)
+
+        return logits
 
     def training_step(self, batch, batch_idx):
         stft, target_midi = batch
-        output = self.forward(stft)
 
-        target_midi = (1 - self.smoothing) * target_midi  # Not smoothing used
+        # Ensure correct shapes: STFT needs channel dim
+        if stft.dim() == 3: stft = stft.unsqueeze(1)  # (B, 1, 120, T)
+        if target_midi.dim() == 3: target_midi = target_midi.unsqueeze(1)
 
-        focal_fn = FocalLoss(alpha=0.75, gamma=2)
-        focal_loss = focal_fn(output, target_midi)
+        logits = self.forward(stft)
 
-        # Combine losses
-        total_loss = focal_loss
+        # Loss
+        loss = self.loss_fn.forward(logits, target_midi)
 
-        if batch_idx == 0:
-            self.training_losses.append(
-                self.total_train_loss / self.trainer.num_training_batches
-            )
-            self.total_train_loss = 0.0
-            # Track learning rate
-            current_lr = self.lr_schedulers().get_last_lr()[-1]
-            self.learning_rates.append(current_lr)
-
-        self.total_train_loss += float(total_loss)
-
-        # Logging for monitoring
-        self.log(
-            "train_loss",
-            self.total_train_loss / self.trainer.num_training_batches,
-            prog_bar=True,
-            on_step=False,
-            on_epoch=True,
+        # Logging
+        batch_value = self.train_metrics(torch.sigmoid(logits), target_midi.int())
+        self.log_dict(
+            batch_value, on_step=True, on_epoch=False, prog_bar=True
         )
+        self.log("lr", self.lr_schedulers().get_last_lr()[-1], on_step=False, on_epoch=True, prog_bar=True)
+        self.log("train_loss", loss, on_step=True, on_epoch=True, prog_bar=True)
 
-        current_lr = self.lr_schedulers().get_last_lr()[-1]
-        self.log("lr", current_lr, prog_bar=True, on_step=False, on_epoch=True)
-        return total_loss
+        return loss
+
+    def on_train_epoch_end(self) -> None:
+        self.train_metrics.reset()
 
     def validation_step(self, batch, batch_idx):
         stft, target_midi = batch
-        output = self.forward(stft)
 
-        focal_fn = FocalLoss(alpha=0.75, gamma=2)
-        focal_loss = focal_fn(output, target_midi)
+        if stft.dim() == 3: stft = stft.unsqueeze(1)
+        if target_midi.dim() == 3: target_midi = target_midi.unsqueeze(1)
 
-        # Combine losses
-        total_loss = focal_loss
+        logits = self.forward(stft)
+        loss = self.loss_fn.forward(logits, target_midi)
 
-        if batch_idx == 0:
-            self.val_losses.append(
-                self.total_val_loss / self.trainer.num_val_batches[0]
-            )
-            self.total_val_loss = 0.0
+        # Probabilities for metrics
+        preds = torch.sigmoid(logits)
+        target_int = target_midi.int()
 
-            # Calculate additional metrics at the start of each epoch
-            with torch.no_grad():
-                # Convert logits to probabilities
-                probs = torch.sigmoid(output)
-                preds = (probs > 0.5).float()
+        # Update Metrics
+        self.val_metrics.update(preds, target_int)
+        self.log("val_loss", loss, on_step=False, on_epoch=True, prog_bar=True)
+        return loss
 
-                # Flatten tensors for metric calculation
-                preds_flat = preds.detach().cpu().numpy().flatten()
-                target_flat = target_midi.detach().cpu().numpy().flatten()
-                probs_flat = probs.detach().cpu().numpy().flatten()
-
-                # Calculate precision, recall, and F1
-                precision, recall, f1, _ = precision_recall_fscore_support(
-                    target_flat, preds_flat, average="binary", zero_division=0
-                )
-                self.val_precision.append(precision)
-                self.val_recall.append(recall)
-                self.val_f1.append(f1)
-
-                # Calculate AUC-ROC if possible
-                try:
-                    auc = roc_auc_score(target_flat, probs_flat)
-                    self.val_auc.append(auc)
-                except ValueError:
-                    # This can happen if there's only one class in the batch
-                    self.val_auc.append(0.5)  # Default value for random classifier
-
-                # Calculate mean average precision
-                try:
-                    map_score = average_precision_score(target_flat, probs_flat)
-                    self.val_map.append(map_score)
-                except ValueError:
-                    self.val_map.append(0.0)
-
-        self.total_val_loss += float(total_loss)
-
-        # Calculate metrics for each batch for real-time feedback
-        with torch.no_grad():
-            # Convert logits to probabilities
-            probs = torch.sigmoid(output)
-            preds = (probs > 0.5).float()
-
-            # Flatten tensors for metric calculation
-            preds_flat = preds.detach().cpu().numpy().flatten()
-            target_flat = target_midi.detach().cpu().numpy().flatten()
-            probs_flat = probs.detach().cpu().numpy().flatten()
-
-            # Calculate precision, recall, and F1
-            precision, recall, f1, _ = precision_recall_fscore_support(
-                target_flat, preds_flat, average="binary", zero_division=0
-            )
-
-        # Logging for monitoring
-        self.log(
-            "val_loss",
-            self.total_val_loss / self.trainer.num_val_batches[0],
+    def on_validation_epoch_end(self) -> None:
+        self.log_dict(
+            self.val_metrics.compute(),
             prog_bar=True,
             on_step=False,
             on_epoch=True,
         )
-        self.log(
-            "val_precision", precision, prog_bar=True, on_step=False, on_epoch=True
-        )
-        self.log("val_recall", recall, prog_bar=True, on_step=False, on_epoch=True)
-        self.log("val_f1", f1, prog_bar=True, on_step=False, on_epoch=True)
-        return total_loss
+        self.val_metrics.reset()
+
 
     def configure_optimizers(self):
         optimizer = torch.optim.AdamW(self.parameters(), lr=self.lr)
 
-        # Cosine annealing with warmup
+        # Cosine annealing with warmup (Copied from your reference)
         def lr_lambda(epoch):
             if epoch < self.warmup_epochs:
                 return float(epoch) / float(max(1, self.warmup_epochs))
             return max(
                 0.01,
-                0.5
-                * (
-                    1.0
-                    + math.cos(
-                        math.pi
-                        * (epoch - self.warmup_epochs)
-                        / (self.epochs - self.warmup_epochs)
-                    )
-                ),
+                0.5 * (1.0 + math.cos(math.pi * (epoch - self.warmup_epochs) / (
+                        self.epochs - self.warmup_epochs)))
             )
 
         scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
@@ -304,7 +256,12 @@ class MeowifyVocal2MIDINet(L.LightningModule):
 
     def predict_step(self, batch, batch_idx):
         if isinstance(batch, list):
-            outputs = self.forward(batch[0])
-            return torch.sigmoid(outputs), batch[1]
-        outputs = self.forward(batch)
-        return torch.sigmoid(outputs)
+            stft, target_midi = batch
+
+            if stft.dim() == 3: stft = stft.unsqueeze(1)
+            if target_midi.dim() == 3: target_midi = target_midi.unsqueeze(1)
+            return torch.sigmoid(self.forward(stft)).squeeze(1), target_midi.squeeze(1)
+        else:
+            stft = batch
+            if stft.dim() == 3: stft = stft.unsqueeze(1)
+            return torch.sigmoid(self.forward(stft)).squeeze(1)

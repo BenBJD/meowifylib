@@ -12,12 +12,13 @@ from meowifylib.constants import (
     FMIN,
     SAMPLE_RATE,
 )
-from meowifylib.neural import MeowifyVocal2MIDINet
+from meowifylib.neural import ViT2MidiNet
 from meowifylib.processing import (
     tensor_to_midi,
     midi_to_audio,
     mix_tracks,
     make_predict_dataset,
+    apply_hmm
 )
 from meowifylib.separate import extract_vocals
 
@@ -45,7 +46,7 @@ def meowify_song(song_path, sample_choices, checkpoint_path):
 
     try:
         # Set up Meowify model
-        model = MeowifyVocal2MIDINet.load_from_checkpoint(checkpoint_path)
+        model = ViT2MidiNet.load_from_checkpoint(checkpoint_path)
         model.eval()
         trainer = L.Trainer(enable_progress_bar=False)
 
@@ -87,6 +88,7 @@ def meowify_song(song_path, sample_choices, checkpoint_path):
             full_test_output.max() - full_test_output.min()
         )
 
+        full_test_output = apply_hmm(full_test_output.unsqueeze(0)).squeeze(0)
         processed_notes = full_test_output > 0.5
 
         # Pad to full 128 notes
